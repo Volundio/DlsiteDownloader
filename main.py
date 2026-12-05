@@ -442,10 +442,23 @@ class DLsiteDownloader:
 
     @staticmethod
     def parse_cookie_string(raw_cookie: str) -> Dict[str, str]:
-        """解析浏览器复制的 Cookie 请求头字符串"""
-        cleaned = raw_cookie.strip().strip('"').strip("'").strip("“").strip("”").strip()
+        """解析浏览器复制的整段 Cookie 请求头，或直接粘贴的 __DLsite_SID 值"""
+        cleaned = raw_cookie.strip().strip('"').strip("'").strip("“").strip("”").strip().strip(";").strip()
+        if not cleaned:
+            return {}
         if cleaned.lower().startswith("cookie:"):
             cleaned = cleaned.split(":", 1)[1].strip()
+            if not cleaned:
+                return {}
+
+        # 兼容从浏览器 DevTools Application 表格整行复制（制表符分隔：__DLsite_SID\t<value>\t...）
+        if "\t" in cleaned and "=" not in cleaned:
+            cols = [c.strip() for c in cleaned.split("\t") if c.strip()]
+            if len(cols) >= 2 and cols[0] == "__DLsite_SID":
+                return {"__DLsite_SID": cols[1]}
+            if len(cols) == 1:
+                return {"__DLsite_SID": cols[0]}
+
         cookies: Dict[str, str] = {}
         for part in cleaned.replace("\r", "").replace("\n", ";").split(";"):
             part = part.strip()
@@ -455,6 +468,11 @@ class DLsiteDownloader:
                 v = v.strip()
                 if k:
                     cookies[k] = v
+
+        # 若未包含键值对（用户直接粘贴了 __DLsite_SID 的纯值），自动作为 __DLsite_SID 处理
+        if not cookies and "=" not in cleaned and not any(ch.isspace() for ch in cleaned):
+            cookies["__DLsite_SID"] = cleaned
+
         return cookies
 
     async def login_with_cookie_string(self, raw_cookie: str, save_session: bool = True) -> bool:
@@ -552,8 +570,8 @@ class DLsiteDownloader:
                             "(HTTP 403, cf-mitigated: challenge)。"
                         )
                         self.user_info("已保留本地保存的账号凭据。")
-                        print("\n请粘贴新的浏览器已登录 DLsite Cookie 字符串直接登录（直接回车退出）：")
-                        cookie_input = input("Cookie：").strip()
+                        print("\n请粘贴浏览器完整 Cookie 字符串或 __DLsite_SID 的值直接登录（直接回车退出）：")
+                        cookie_input = input("Cookie / __DLsite_SID：").strip()
                         if cookie_input:
                             return await self.login_with_cookie_string(cookie_input, save_session=True)
                         return False
@@ -601,8 +619,8 @@ class DLsiteDownloader:
                     "登录被拦截：login.dlsite.com 触发了 Cloudflare 人机验证挑战 "
                     "(HTTP 403, cf-mitigated: challenge)，纯 HTTP 客户端无法自动通过人机验证。"
                 )
-                print("\n请粘贴浏览器已登录 DLsite 的 Cookie 字符串直接进入（直接回车退出）：")
-                cookie_input = input("Cookie：").strip()
+                print("\n请粘贴浏览器完整 Cookie 字符串或 __DLsite_SID 的值直接进入（直接回车退出）：")
+                cookie_input = input("Cookie / __DLsite_SID：").strip()
                 if cookie_input:
                     return await self.login_with_cookie_string(cookie_input, save_session=True)
             else:
@@ -627,9 +645,9 @@ class DLsiteDownloader:
             return await self._login_with_password()
 
         # 2. 本地无保存的 Cookie 时，优先支持手动输入 Cookie，验证成功直接存储
-        print("\n[优先登录方式] 请粘贴浏览器已登录 DLsite 的 Cookie 字符串")
+        print("\n[优先登录方式] 请粘贴浏览器已登录 DLsite 的完整 Cookie 或 __DLsite_SID 的值")
         print("提示：验证成功后将直接保存到本地；若直接回车跳过或 Cookie 无效，将自动切换账号密码登录")
-        cookie_input = input("Cookie（直接回车改用账号密码登录）：").strip()
+        cookie_input = input("Cookie / __DLsite_SID（直接回车改用账号密码登录）：").strip()
         if cookie_input:
             if await self.login_with_cookie_string(cookie_input, save_session=True):
                 return True
