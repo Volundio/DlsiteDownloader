@@ -8,6 +8,7 @@ import asyncio
 import os
 import sys
 import json
+import time
 import logging
 import urllib.request
 import urllib.parse
@@ -22,7 +23,7 @@ if sys.platform.startswith('win'):
 
 try:
     from dlsite_async import PlayAPI, EbookSession, EpubFixedSession, EpubReflowableSession
-    from dlsite_async.exceptions import DlsiteError
+    from dlsite_async.exceptions import AuthenticationError, DlsiteError
 except ImportError:
     print("错误：请先安装依赖库", flush=True)
     print("运行命令：pip install -r requirements.txt", flush=True)
@@ -318,33 +319,48 @@ class DLsiteDownloader:
                 user_data["credentials"] = {
                     "username": username,
                     "password": password,
-                    "last_login": asyncio.get_event_loop().time()
+                    "last_login": time.time()
                 }
                 self.user_info("账号密码已保存")
             
             # 更新会话信息
             if save_session and self.play_api and hasattr(self.play_api, 'session'):
                 session_data = {}
-                
-                # 保存 cookies
-                if hasattr(self.play_api.session, 'cookie_jar'):
-                    cookies = {}
-                    for cookie in self.play_api.session.cookie_jar:
+                session = self.play_api.session
+
+                # 保存 cookies（兼容 dlsite-async>=1.0 的 curl_cffi AsyncSession 与旧版 aiohttp）
+                cookies = {}
+                if hasattr(session, 'cookies') and hasattr(session.cookies, 'jar'):
+                    for idx, cookie in enumerate(session.cookies.jar):
+                        key = f"{cookie.domain}:{cookie.path}:{cookie.name}" if cookie.domain else f"{idx}:{cookie.name}"
+                        cookies[key] = {
+                            'name': cookie.name,
+                            'value': cookie.value,
+                            'domain': cookie.domain or '',
+                            'path': cookie.path or '/',
+                            'secure': bool(getattr(cookie, 'secure', False)),
+                        }
+                    session_data['cookies'] = cookies
+                elif hasattr(session, 'cookie_jar'):
+                    for cookie in session.cookie_jar:
                         cookies[cookie.key] = {
+                            'name': cookie.key,
                             'value': cookie.value,
                             'domain': cookie['domain'],
                             'path': cookie['path']
                         }
                     session_data['cookies'] = cookies
-                
+
                 # 保存其他会话信息
                 if hasattr(self.play_api, '_headers'):
                     session_data['headers'] = dict(self.play_api._headers)
-                elif hasattr(self.play_api, 'session') and hasattr(self.play_api.session, '_default_headers'):
-                    session_data['headers'] = dict(self.play_api.session._default_headers)
-                
+                elif hasattr(session, 'headers') and session.headers:
+                    session_data['headers'] = dict(session.headers)
+                elif hasattr(session, '_default_headers'):
+                    session_data['headers'] = dict(session._default_headers)
+
                 # 保存时间戳
-                session_data['timestamp'] = asyncio.get_event_loop().time()
+                session_data['timestamp'] = time.time()
                 user_data["session"] = session_data
                 self.user_info("会话信息已保存")
             
@@ -376,26 +392,107 @@ class DLsiteDownloader:
         return None
     
     def load_session(self) -> bool:
-        """加载已保存的会话信息"""
+        """检查本地是否保存有会话 Cookie 数据"""
         try:
             user_data = self.load_user_data()
             if user_data and "session" in user_data:
                 session_data = user_data["session"]
-                
-                # 检查会话是否过期（7天）
-                current_time = asyncio.get_event_loop().time()
-                if current_time - session_data.get('timestamp', 0) > 7 * 24 * 3600:
-                    self.user_info("会话已过期，需要重新登录")
-                    # 删除过期的session数据
-                    user_data.pop("session", None)
-                    with open(self.user_data_file, 'w', encoding='utf-8') as f:
-                        json.dump(user_data, f, indent=2, ensure_ascii=False)
-                    return False
-                
-                self.user_debug(f"从 {self.user_data_file} 加载会话信息")
-                return True
+                if session_data.get('cookies'):
+                    self.user_debug(f"从 {self.user_data_file} 检测到已保存的 Cookie 会话")
+                    return True
         except Exception as e:
             self.user_debug(f"加载会话失败：{str(e)}")
+        return False
+
+    async def restore_session(self) -> str:
+        """尝试恢复并向服务端验证已保存的会话 Cookie
+        返回状态: 'ok' | 'none' | 'expired'
+        """
+        if not self.load_session():
+            return "none"
+        user_data = self.load_user_data() or {}
+        cookies_data = user_data.get("session", {}).get("cookies", {})
+        if not cookies_data:
+            return "none"
+
+        self.user_info("检测到本地保存的 Cookie，正在验证有效性...")
+        api = self.create_play_api()
+        try:
+            if hasattr(api.session, "cookies") and hasattr(api.session.cookies, "set"):
+                for key, item in cookies_data.items():
+                    name = item.get("name") or key
+                    value = item.get("value", "")
+                    domain = item.get("domain", "") or ".dlsite.com"
+                    path = item.get("path", "/")
+                    secure = bool(item.get("secure", False))
+                    api.session.cookies.set(name, value, domain=domain, path=path, secure=secure)
+            count, _, _ = await api._get_product_count(0)
+            api._authed = True
+            self.play_api = api
+            self.user_info(f"本地 Cookie 验证通过！（已购项目：{count}）")
+            return "ok"
+        except Exception as e:
+            self.user_debug(f"本地保存的 Cookie 验证未通过：{e}")
+            await api.close()
+            resp = getattr(e, "response", None)
+            status_code = getattr(resp, "status_code", None) if resp is not None else None
+            if status_code in (401, 403):
+                self.clear_saved_data(clear_credentials=False, clear_session=True)
+            return "expired"
+
+    @staticmethod
+    def parse_cookie_string(raw_cookie: str) -> Dict[str, str]:
+        """解析浏览器复制的 Cookie 请求头字符串"""
+        cleaned = raw_cookie.strip().strip('"').strip("'").strip("“").strip("”").strip()
+        if cleaned.lower().startswith("cookie:"):
+            cleaned = cleaned.split(":", 1)[1].strip()
+        cookies: Dict[str, str] = {}
+        for part in cleaned.replace("\r", "").replace("\n", ";").split(";"):
+            part = part.strip()
+            if "=" in part:
+                k, v = part.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if k:
+                    cookies[k] = v
+        return cookies
+
+    async def login_with_cookie_string(self, raw_cookie: str, save_session: bool = True) -> bool:
+        """使用浏览器抓取的 Cookie 字符串直接建立 PlayAPI 会话"""
+        cookies = self.parse_cookie_string(raw_cookie)
+        if not cookies:
+            self.user_error("未解析到有效的 Cookie 内容")
+            return False
+
+        api = self.create_play_api()
+        try:
+            for name, value in cookies.items():
+                api.session.cookies.set(name, value, domain=".dlsite.com", path="/")
+            count, _, _ = await api._get_product_count(0)
+            api._authed = True
+            self.play_api = api
+            self.user_info(f"Cookie 会话验证成功！（检测到账户已购项目：{count}）")
+            if save_session:
+                self.save_user_data(save_session=True)
+            return True
+        except Exception as e:
+            await api.close()
+            self.user_error(f"Cookie 登录验证失败：{e}")
+            return False
+
+    @staticmethod
+    def _is_cloudflare_challenge(err: Exception) -> bool:
+        """检测异常是否由 Cloudflare 人机验证挑战 (HTTP 403) 引起"""
+        resp = getattr(err, "response", None)
+        if resp is not None:
+            status_code = getattr(resp, "status_code", None)
+            headers = getattr(resp, "headers", {}) or {}
+            cf_mitigated = headers.get("cf-mitigated", "") if hasattr(headers, "get") else ""
+            if status_code == 403 and cf_mitigated == "challenge":
+                return True
+            text = getattr(resp, "text", "") or ""
+            if status_code == 403 and ("Just a moment..." in text or "challenges.cloudflare.com" in text):
+                return True
         return False
     
     def clear_saved_data(self, clear_credentials: bool = True, clear_session: bool = True) -> None:
@@ -431,76 +528,115 @@ class DLsiteDownloader:
         except Exception as e:
             print(f"清除数据失败：{str(e)}")
         
-    async def login(self) -> bool:
-        """用户登录功能"""
-        self.user_info("=" * 50)
-        self.user_info("欢迎使用 DLsite 下载器")
-        self.user_info("=" * 50)
-        
-        # 尝试加载已保存的凭据
+    async def _login_with_password(self) -> bool:
+        """账号密码登录流程（优先尝试本地已保存凭据，否则手动输入）"""
         saved_credentials = self.load_credentials()
         if saved_credentials:
-            self.user_info("检测到已保存的登录信息，尝试自动登录...")
             username = saved_credentials.get('username')
             password = saved_credentials.get('password')
-            
             if username and password:
                 try:
-                    self.user_info("正在使用保存的凭据登录...")
+                    self.user_info("检测到已保存的账号密码，正在尝试登录...")
                     self.play_api = self.create_play_api()
                     await self.play_api.login(username, password)
-                    self.user_info("自动登录成功！")
-                    # 保存新的会话信息（保持原有的凭据）
+                    self.user_info("账号密码自动登录成功！")
                     self.save_user_data(save_session=True)
                     return True
                 except Exception as e:
-                    self.user_error(f"自动登录失败：{str(e)}")
-                    print("将尝试手动登录...")
-                    # 清除可能无效的凭据
-                    self.clear_saved_data()
-        
-        # 手动登录流程
-        print("\n请输入您的 DLsite 登录信息：")
-        print("提示：登录成功后，凭据将保存到本地以便下次自动登录")
-        
+                    if self.play_api:
+                        await self.play_api.close()
+                        self.play_api = None
+                    if self._is_cloudflare_challenge(e):
+                        self.user_error(
+                            "账号密码登录被拦截：login.dlsite.com 触发了 Cloudflare 人机验证挑战 "
+                            "(HTTP 403, cf-mitigated: challenge)。"
+                        )
+                        self.user_info("已保留本地保存的账号凭据。")
+                        print("\n请粘贴新的浏览器已登录 DLsite Cookie 字符串直接登录（直接回车退出）：")
+                        cookie_input = input("Cookie：").strip()
+                        if cookie_input:
+                            return await self.login_with_cookie_string(cookie_input, save_session=True)
+                        return False
+                    self.user_error(f"已保存的账号密码登录失败：{str(e)}")
+                    if isinstance(e, AuthenticationError):
+                        print("保存的账号或密码无效，将清除凭据并改用手动输入...")
+                        self.clear_saved_data(clear_credentials=True, clear_session=False)
+                    else:
+                        print("将尝试手动输入账号密码（已保留原保存凭据）...")
+
+        print("\n请输入您的 DLsite 账号密码：")
         while True:
             username = input("用户名/邮箱：").strip()
             if username:
                 break
             print("用户名不能为空，请重新输入")
-        
+
         while True:
             password = getpass("密码：")
             if password:
                 break
             print("密码不能为空，请重新输入")
-        
+
         try:
             print("正在登录中...")
             self.play_api = self.create_play_api()
             await self.play_api.login(username, password)
             print("登录成功！")
-            
-            # 分别询问是否保存凭据和会话
-            print("\n请选择要保存的信息：")
-            save_credentials = input("是否保存账号密码以便下次自动登录？(y/n)：").strip().lower() in ['y', 'yes', '是']
-            save_session = input("是否保存会话信息以减少登录频率？(y/n)：").strip().lower() in ['y', 'yes', '是']
-            
-            if save_credentials or save_session:
-                self.save_user_data(
-                    save_credentials=save_credentials,
-                    save_session=save_session,
-                    username=username if save_credentials else None,
-                    password=password if save_credentials else None
-                )
-            else:
-                print("未保存任何登录信息，下次需要重新输入")
-            
+
+            save_credentials = input("\n是否保存账号密码以便下次 Cookie 失效时自动登录？(y/n)：").strip().lower() in ['y', 'yes', '是']
+            self.save_user_data(
+                save_credentials=save_credentials,
+                save_session=True,
+                username=username if save_credentials else None,
+                password=password if save_credentials else None
+            )
             return True
-            
+
         except Exception as e:
-            print(f"登录失败：{str(e)}")
+            if self.play_api:
+                await self.play_api.close()
+                self.play_api = None
+            if self._is_cloudflare_challenge(e):
+                self.user_error(
+                    "登录被拦截：login.dlsite.com 触发了 Cloudflare 人机验证挑战 "
+                    "(HTTP 403, cf-mitigated: challenge)，纯 HTTP 客户端无法自动通过人机验证。"
+                )
+                print("\n请粘贴浏览器已登录 DLsite 的 Cookie 字符串直接进入（直接回车退出）：")
+                cookie_input = input("Cookie：").strip()
+                if cookie_input:
+                    return await self.login_with_cookie_string(cookie_input, save_session=True)
+            else:
+                print(f"登录失败：{str(e)}")
             return False
+
+    async def login(self) -> bool:
+        """用户登录功能：
+        1. 若本地已存储 Cookie，优先验证并复用；若该 Cookie 已失效，自动回退账号密码登录。
+        2. 若本地无已存储 Cookie，优先提示手动输入 Cookie（成功直接存储），跳过或失效则使用账号密码登录。
+        """
+        self.user_info("=" * 50)
+        self.user_info("欢迎使用 DLsite 下载器")
+        self.user_info("=" * 50)
+
+        # 1. 优先尝试恢复本地已存储的 Cookie
+        session_status = await self.restore_session()
+        if session_status == "ok":
+            return True
+        if session_status == "expired":
+            self.user_info("本地保存的 Cookie 已失效，切换为账号密码登录...")
+            return await self._login_with_password()
+
+        # 2. 本地无保存的 Cookie 时，优先支持手动输入 Cookie，验证成功直接存储
+        print("\n[优先登录方式] 请粘贴浏览器已登录 DLsite 的 Cookie 字符串")
+        print("提示：验证成功后将直接保存到本地；若直接回车跳过或 Cookie 无效，将自动切换账号密码登录")
+        cookie_input = input("Cookie（直接回车改用账号密码登录）：").strip()
+        if cookie_input:
+            if await self.login_with_cookie_string(cookie_input, save_session=True):
+                return True
+            self.user_info("输入的 Cookie 无效或已失效，切换为账号密码登录...")
+
+        # 3. 回退到账号密码登录
+        return await self._login_with_password()
     
     async def get_purchased_books(self) -> List:
         """获取用户购买的图书类作品"""
@@ -569,7 +705,8 @@ class DLsiteDownloader:
         for i, (work, release_date) in enumerate(current_page_works):
             global_idx = start_idx + i + 1
             print(f"{global_idx:3d}. [{work.product_id}] {work.work_name}")
-            print(f"     发售日期：{release_date.strftime('%Y-%m-%d')}")
+            release_str = release_date.strftime('%Y-%m-%d') if release_date else '未知'
+            print(f"     发售日期：{release_str}")
             print(f"     作品类型：{work.work_type}")
             print("-" * 80)
         
@@ -931,7 +1068,8 @@ class DLsiteDownloader:
                         f"  [{file_idx}/{len(direct_files)}] {filename} (type={playfile.type}, {crypt_tag})",
                         end="\r"
                     )
-                    if hasattr(playfile, "is_ebook") and not playfile.is_ebook and not playfile.is_epub and playfile.type == "image":
+                    is_epub_any = getattr(playfile, "is_epub_fixed", False) or getattr(playfile, "is_epub_reflowable", False)
+                    if hasattr(playfile, "is_ebook") and not playfile.is_ebook and not is_epub_any and playfile.type == "image":
                         dest_dir = os.path.join(download_dir, "images")
                     else:
                         dest_dir = download_dir
